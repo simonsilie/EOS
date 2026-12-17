@@ -1,6 +1,7 @@
 import html
 from dataclasses import dataclass
 from typing import Optional, cast
+from uuid import UUID
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import HTTPException, RequestValidationError
@@ -40,6 +41,9 @@ def _problem_response(
     }
 
     if cause is not None:
+        report_id = getattr(cause, "ems_report_id", None)
+        if isinstance(report_id, UUID):
+            body["report_id"] = str(report_id)
         logger.exception(cause)
 
     return JSONResponse(

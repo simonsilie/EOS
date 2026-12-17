@@ -19,6 +19,7 @@ from akkudoktoreos.core.coreabc import (
     PredictionMixin,
     get_ems,
 )
+from akkudoktoreos.core.emsdiagnostics import ForecastKey, forecast_coverage
 from akkudoktoreos.core.pydantic import PydanticBaseModel
 from akkudoktoreos.devices.appliancescheduling import estimate_daily_load
 from akkudoktoreos.optimization.kernel.problem import GridConnection, PlanningProblem
@@ -32,6 +33,7 @@ from akkudoktoreos.optimization.request.grid import (
     Forecasts,
     TimeGrid,
     build_time_grid,
+    finite_prefix,
     read_series,
     slice_forecasts,
 )
@@ -183,14 +185,21 @@ class PlanningRequest(ConfigMixin, MeasurementMixin, PredictionMixin, PydanticBa
     async def _forecasts(self, grid: TimeGrid) -> Forecasts:
         """Read or take the four forecast series and cut them to the grid."""
         supplied = self.forecasts
+        coverage = forecast_coverage.get()
         updated = [False]
 
         async def series(
-            given: Optional[list[float]], key: str, energy: bool = False
+            given: Optional[list[float]], key: ForecastKey, energy: bool = False
         ) -> np.ndarray:
-            return await read_series(
+            if coverage is not None:
+                coverage[key] = None
+            values = await read_series(
                 self.prediction, grid, key, energy=energy, supplied=given, updated=updated
             )
+            if coverage is not None:
+                stop = grid.first + grid.control_slots + grid.requested_tail_slots
+                coverage[key] = max(0, finite_prefix(values, grid.first, stop) - grid.first)
+            return values
 
         pv = await series(supplied.pv_forecast_wh, "pvforecast_ac_power", energy=True)
         load = await series(supplied.total_load, "loadforecast_power_w", energy=True)

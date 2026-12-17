@@ -12,6 +12,26 @@ to troubleshoot problems.
 - You can also save logs to a file for later review.
 - Log files are rotated automatically to avoid becoming too large.
 
+## Reviewing a failed energy-management run
+
+When an unexpected exception aborts a run, look for `EMS diagnostic report` in the log.
+The next value is the report ID. For API calls the same ID appears as `report_id` in the
+500 response. Input rejections and errors that let the run continue do not create reports.
+
+Open `ems-reports/<report_id>.json` under the EOS output directory, or use
+`GET /v1/energy-management/reports/{report_id}` on your EOS server. Anyone with API access
+and the ID can read the report. Add `?download=true` to save a copy.
+
+The report contains the UTC time, software versions, operating system, failed stage,
+exception type and selected run events. Optimization reports include the algorithm,
+planning horizon and interval. For each forecast read, `forecast_slots` counts consecutive
+usable intervals from the start of planning through the requested tail. A null value
+means the read failed. An absent series was never reached.
+
+EOS keeps the ten newest reports locally. It excludes raw log lines, exception messages,
+credentials, location and forecast values. **Read the entire file before attaching it to
+an issue.** EOS never uploads it automatically.
+
 ## Controlling Log Details
 
 ### 1. Command-Line Option
