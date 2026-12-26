@@ -297,7 +297,9 @@ class TestPrediction:
             "generated_at": repeated + quarter + 1,
             "pv": {"forecast": [[repeated, 0]]},
             "load": {"forecast": [[repeated, 800]]},
-            "price": {"price": [[repeated, 5], [repeated + quarter, -1.25]]},
+            "price": {
+                "price": [[repeated, 5], [repeated + quarter, -1.25], [start + 100 * quarter, 2]]
+            },
         }
 
         def get(url: str, **kwargs: object) -> Mock:
@@ -305,7 +307,10 @@ class TestPrediction:
 
         monkeypatch.setattr(prediction.requests, "get", get)
         page = BeautifulSoup(to_xml(prediction.Prediction("localhost", 8503)), "html.parser")
-        assert [item.text for item in page.select("[data-reading]")] == [
+        today, tomorrow = page.select("[data-forecast-day]")
+        assert "Incomplete (1/96)" in tomorrow.text
+        assert tomorrow.select("[data-reading]")[-1].text == "No data"
+        assert [item.text for item in today.select("[data-reading]")] == [
             "02:15–02:30 (UTC+01:00)",
             "0 W",
             "800 W",
