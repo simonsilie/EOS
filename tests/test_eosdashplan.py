@@ -314,7 +314,7 @@ class TestPlan:
         )
         assert "Off" not in summary
         assert summary.count("11:00") == 1 and "Self consumption" in summary
-        assert "Pause power sequence" in summary and "Non export" not in summary
+        assert "Pause power sequence" in summary and "Hold" not in summary
         assert TestPlanChartCard.bars(plots[0])
         assert plots[0].x_range.start == plots[1].x_range.start
         assert plots[0].x_range.end == plots[1].x_range.end
@@ -325,17 +325,52 @@ class TestPlan:
         assert "No upcoming actions scheduled." in page
         assert "Can not create plan chart" not in page
 
-    def test_missing_plan(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_schedule_shows_changes_per_device(self, plots: list[Any], config: SettingsEOS) -> None:
+        start = to_datetime("2099-01-01T08:00:00Z", in_timezone="UTC")
+        schedule = make_plan(
+            (start.add(hours=2), "NON_EXPORT"),
+            (to_datetime("2000-01-01", in_timezone="UTC"), "NON_EXPORT"),
+            (start, "NON_EXPORT"),
+            (start.add(hours=1), "IDLE"),
+        )
+        for index, instruction in enumerate(schedule.instructions):
+            assert isinstance(instruction, FRBCInstruction)
+            instruction.peak_shaving_threshold_w = 1000 + index
+        for hour, factor in enumerate((0.5, 0.75, 1.0)):
+            schedule.instructions.append(
+                FRBCInstruction(
+                    id=f"car@{hour}",
+                    execution_time=start.add(hours=hour),
+                    actuator_id="car",
+                    operation_mode_id="GRID_SUPPORT_IMPORT",
+                    operation_mode_factor=factor,
+                )
+            )
+        plan.plan_settings().alias[plan.mode_key("IDLE")] = "Wait"
+
+        summary = to_xml(plan.PlanSchedule(schedule, config))
+
+        assert summary.count("battery1") == 2
+        assert summary.index("Wait") < summary.index("Hold, charge from PV only")
+        assert summary.index("Charge 50%") < summary.index("Charge 75%") < summary.index(">Charge<")
+
+    @pytest.mark.parametrize("missing_solution", [True, False])
+    def test_missing_plan(self, monkeypatch: pytest.MonkeyPatch, missing_solution: bool) -> None:
         monkeypatch.setattr(eosstatus, "eos_config", None)
         monkeypatch.setattr(eosstatus, "eos_solution", None)
         start = to_datetime("2026-01-01", in_timezone="UTC")
         solution = make_solution(start, {"grid_energy_wh": [1.0] * 2})
         missing = requests.Response()
         missing.status_code = 404
-        responses = [Mock(json=lambda: {}), Mock(json=lambda: jsonable_encoder(solution)), missing]
+        responses: list[Mock | requests.Response] = [Mock(json=lambda: {})]
+        if not missing_solution:
+            responses.append(Mock(json=lambda: jsonable_encoder(solution)))
+        responses.append(missing)
         monkeypatch.setattr(plan.requests, "get", Mock(side_effect=responses))
 
-        assert "No plan available." in to_xml(plan.Plan("localhost", 8503))
+        page = to_xml(plan.Plan("localhost", 8503))
+        assert "No plan available." in page
+        assert "automatic optimization" in page and "energy management run" in page
 
     def test_the_plan_page_does_not_print_its_request(
         self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]

@@ -1994,42 +1994,65 @@ def PlanSchedule(plan: EnergyManagementPlan, config: SettingsEOS) -> Div:
     generated = to_datetime(plan.generated_at, in_timezone=zone, as_string="DD.MM.YYYY HH:mm")
     now = to_datetime(in_timezone=zone)
     # Match the timeline: the last instruction for a device at a given instant wins.
-    upcoming: dict[float, dict[str, EnergyManagementInstruction]] = {}
+    steps: dict[float, dict[str, EnergyManagementInstruction]] = {}
     for instruction in plan.instructions:
-        if instruction.id is None or compare_datetimes(instruction.execution_time, now).lt:
-            continue
-        devices = upcoming.setdefault(instruction.execution_time.timestamp(), {})
-        devices[instruction.resource_id] = instruction
+        if instruction.id is not None:
+            devices = steps.setdefault(instruction.execution_time.timestamp(), {})
+            devices[instruction.resource_id] = instruction
 
-    def device_action(instruction: EnergyManagementInstruction) -> Div:
-        mode = str(getattr(instruction, "operation_mode_id", None) or instruction.type)
-        label = plan_mode_label(mode)
-        if label == mode:
-            label = {
-                "PEBCInstruction": tr("Set power limits"),
-                "PPBCScheduleInstruction": tr("Schedule power sequence"),
-                "PPBCStartInterruptionInstruction": tr("Pause power sequence"),
-                "PPBCEndInterruptionInstruction": tr("Resume power sequence"),
-            }.get(mode, tr(mode.replace("_", " ").capitalize()))
-        return Div(
-            P(device_alias(instruction.resource_id), cls="font-medium"),
-            P(label),
-            cls="sm:grid sm:grid-cols-[minmax(0,16rem)_1fr] sm:gap-4",
-        )
-
+    labels = {
+        "GRID_SUPPORT_IMPORT": tr("Charge"),
+        "GRID_SUPPORT_EXPORT": tr("Discharge to grid"),
+        "NON_EXPORT": tr("Hold, charge from PV only"),
+        "FORCED_CHARGE": tr("Forced charge"),
+        "SELF_CONSUMPTION": tr("Self consumption"),
+        "IDLE": tr("Idle"),
+        "RUN": tr("Run"),
+        "OFF": tr("Off"),
+        "PEBCInstruction": tr("Set power limits"),
+        "PPBCScheduleInstruction": tr("Schedule power sequence"),
+        "PPBCStartInterruptionInstruction": tr("Pause power sequence"),
+        "PPBCEndInterruptionInstruction": tr("Resume power sequence"),
+    }
+    previous: dict[str, str] = {}
     actions = []
-    for instant in sorted(upcoming)[:3]:
+    for instant, devices in sorted(steps.items()):
+        changes = []
+        for resource_id, instruction in devices.items():
+            mode = str(getattr(instruction, "operation_mode_id", None) or instruction.type)
+            label = plan_mode_label(mode)
+            if label == mode:
+                label = labels.get(mode) or tr(mode.replace("_", " ").capitalize())
+            factor = getattr(instruction, "operation_mode_factor", None)
+            if factor is not None and 0.0 < factor < 1.0:
+                label += f" {factor * 100:.0f}%"
+            if previous.get(resource_id) == label:
+                continue
+            previous[resource_id] = label
+            if compare_datetimes(instruction.execution_time, now).lt:
+                continue
+            changes.append(
+                Div(
+                    P(device_alias(resource_id), cls="font-medium"),
+                    P(label),
+                    cls="sm:grid sm:grid-cols-[minmax(0,16rem)_1fr] sm:gap-4",
+                )
+            )
+        if not changes:
+            continue
         when = to_datetime(instant, in_timezone=zone, as_string="DD.MM. HH:mm")
         actions.append(
             Li(
                 P(when, cls="font-semibold tabular-nums whitespace-nowrap"),
                 Div(
-                    *(device_action(item) for item in upcoming[instant].values()),
+                    *changes,
                     cls="min-w-0 space-y-2 [overflow-wrap:anywhere]",
                 ),
                 cls="grid grid-cols-[auto_1fr] gap-4 py-2",
             )
         )
+        if len(actions) == 3:
+            break
     return Div(
         Div(
             H2(tr("Next scheduled actions"), cls="text-lg font-semibold"),
@@ -2040,6 +2063,17 @@ def PlanSchedule(plan: EnergyManagementPlan, config: SettingsEOS) -> Div:
         if actions
         else P(tr("No upcoming actions scheduled.")),
         cls="space-y-2",
+    )
+
+
+def _missing_plan() -> Div:
+    return Div(
+        P(tr("No plan available.")),
+        P(
+            tr(
+                "Check that automatic optimization is configured and an energy management run has succeeded."
+            )
+        ),
     )
 
 
@@ -2114,7 +2148,7 @@ def Plan(eos_host: str, eos_port: Union[str, int], data: Optional[dict] = None) 
             solution_json = result.json()
         except requests.exceptions.HTTPError as e:
             if result.status_code == 404:
-                return Div(tr("No plan available."))
+                return _missing_plan()
             detail = result.json()["detail"]
             warning_msg = tr(
                 "Can not retrieve optimization solution from {server}: {error},\n{detail}",
@@ -2141,7 +2175,7 @@ def Plan(eos_host: str, eos_port: Union[str, int], data: Optional[dict] = None) 
             plan_json = result.json()
         except requests.exceptions.HTTPError as e:
             if result.status_code == 404:
-                return Div(tr("No plan available."))
+                return _missing_plan()
             detail = result.json()["detail"]
             warning_msg = tr(
                 "Can not retrieve plan from {server}: {error},\n{detail}",
