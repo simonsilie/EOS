@@ -287,7 +287,10 @@ class TestPrediction:
             for gap in today[2].select(type=prediction.BoxAnnotation)
         )
 
-    def test_quarter_hour_price_with_hourly_power(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    @pytest.mark.parametrize("tomorrow_count", [1, 2])
+    def test_quarter_hour_price_with_hourly_power(
+        self, monkeypatch: pytest.MonkeyPatch, tomorrow_count: int
+    ) -> None:
         start = to_datetime("2026-10-25", in_timezone="Europe/Berlin").int_timestamp * 1000
         quarter = 900_000
         repeated = start + 12 * quarter
@@ -298,7 +301,11 @@ class TestPrediction:
             "pv": {"forecast": [[repeated, 0]]},
             "load": {"forecast": [[repeated, 800]]},
             "price": {
-                "price": [[repeated, 5], [repeated + quarter, -1.25], [start + 100 * quarter, 2]]
+                "price": [
+                    [repeated, 5],
+                    [repeated + quarter, -1.25],
+                    *[[start + (100 + 2 * i) * quarter, 2] for i in range(tomorrow_count)],
+                ]
             },
         }
 
@@ -308,7 +315,7 @@ class TestPrediction:
         monkeypatch.setattr(prediction.requests, "get", get)
         page = BeautifulSoup(to_xml(prediction.Prediction("localhost", 8503)), "html.parser")
         today, tomorrow = page.select("[data-forecast-day]")
-        assert "Incomplete (1/96)" in tomorrow.text
+        assert f"Incomplete ({tomorrow_count}/96)" in tomorrow.text
         assert tomorrow.select("[data-reading]")[-1].text == "No data"
         assert [item.text for item in today.select("[data-reading]")] == [
             "02:15–02:30 (UTC+01:00)",

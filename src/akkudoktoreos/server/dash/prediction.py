@@ -69,9 +69,11 @@ def _day(overview: dict, day: DateTime, dark: bool) -> FT:
         times = list(samples)
         values = list(samples.values())
         # The overview omits missing samples. A gap must not extend the preceding price.
-        # Only a singleton needs cadence evidence from another day.
-        cadence_times = [t for t, _ in points] if len(times) == 1 else times
-        step = min([3_600_000, *(b - a for a, b in pairwise(cadence_times))])
+        step = min([3_600_000, *(b - a for a, b in pairwise(times))])
+        # Sparse days can hide gaps at regular multiples of a finer cadence.
+        # A complete local day may legitimately have a different resolution.
+        if times and len(times) * step < end - start:
+            step = min([step, *(b[0] - a[0] for a, b in pairwise(points))])
         stops = [min(t + step, end) for t in times]
         boundaries.update(times)
         boundaries.update(stops)
