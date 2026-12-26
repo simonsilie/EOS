@@ -135,7 +135,7 @@ class TestAvailablePredictionSeries:
         monkeypatch.setattr(prediction, "Error", self.error)
         monkeypatch.setattr(prediction, "P", self.message)
 
-    def test_loadimport_only_needs_weather_details(self):
+    def test_loadimport_only_needs_weather_details(self) -> None:
         assert prediction._details("http://localhost:8503", False) == "prediction grid"
         assert self.requested == PREDICTION_KEYS[:-3]
         plots = self.grid.call_args.args
@@ -241,7 +241,7 @@ class TestPrediction:
             "timezone": zone,
             "today": start,
             "pv": {
-                "forecast": points,
+                "forecast": [[start - 900_000, 0], *points],
                 "daily": [
                     {"day": start, "forecast_kwh": 23.45, "complete": True},
                     {"day": tomorrow, "forecast_kwh": 0, "complete": False},

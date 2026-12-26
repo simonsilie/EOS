@@ -76,9 +76,9 @@ def _day(overview: dict, day: DateTime, dark: bool) -> FT:
         series = overview.get(key) or {}
         points = series.get("price" if key == "price" else "forecast", [])
         # Raw samples mark interval starts. Never extend a bar across missing intervals.
-        step = min([3_600_000, *(b[0] - a[0] for a, b in pairwise(points))])
-        times = [t for t, _ in points if start <= t < end]
-        values = [v for t, v in points if start <= t < end]
+        samples = [(t, v) for t, v in points if start <= t < end]
+        times = [t for t, _ in samples]
+        step = min([3_600_000, *(b - a for a, b in pairwise(times))])
         complete = len(times) * step == end - start and all(
             t == start + i * step for i, t in enumerate(times)
         )
@@ -118,7 +118,12 @@ def _day(overview: dict, day: DateTime, dark: bool) -> FT:
             plot.yaxis.visible = False
             plot.ygrid.visible = False
         plot.xaxis.formatter = formatter
-        plot.vbar(x=[t + step / 2 for t in times], top=values, width=step * 0.94, color=color)
+        plot.vbar(
+            x=[t + step / 2 for t in times],
+            top=[v for _, v in samples],
+            width=step * 0.94,
+            color=color,
+        )
         plot.add_layout(marker)
         plot.add_layout(clock)
         plot.js_on_event("tap", select)
@@ -285,6 +290,7 @@ def Prediction(eos_host: str, eos_port: Union[str, int], data: Optional[dict] = 
     panels = []
     for offset, title in enumerate((tr("Today"), tr("Tomorrow"))):
         day = today.add(days=offset)
+        date_label = to_datetime(day, as_string="DD.MM.", in_timezone=overview["timezone"])
         choices.append(
             FormLabel(
                 Input(
@@ -294,7 +300,7 @@ def Prediction(eos_host: str, eos_port: Union[str, int], data: Optional[dict] = 
                     checked=offset == 0,
                     onchange="document.querySelectorAll('[data-forecast-day]').forEach(p => p.hidden = p.dataset.forecastDay !== this.value)",
                 ),
-                f"{title} {day:%d.%m.}",
+                f"{title} {date_label}",
                 cls="inline-flex items-center gap-2 cursor-pointer py-2",
             )
         )
