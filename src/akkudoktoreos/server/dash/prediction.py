@@ -1,13 +1,14 @@
 """Compare daily forecasts on a common local time axis."""
 
+from bisect import bisect_right
 from itertools import pairwise
 from typing import Optional, Union
 
 import pandas as pd
 import requests
 from babel.numbers import format_decimal
+from bokeh.document import Document
 from bokeh.embed import components
-from bokeh.layouts import column
 from bokeh.models import (
     BasicTicker,
     ColumnDataSource,
@@ -16,9 +17,12 @@ from bokeh.models import (
     LinearAxis,
     Range1d,
 )
-from bokeh.models.annotations import Label, Span, Title
+from bokeh.models.annotations import BoxAnnotation, Span
+from bokeh.plotting import figure
 from fasthtml.common import Input
 from fasthtml.common import Label as FormLabel
+from fasthtml.common import Span as TextSpan
+from fasthtml.common import Style
 from monsterui.franken import FT, Details, Div, Grid, NotStr, P, Strong, Summary
 
 from akkudoktoreos.core.pydantic import PydanticDateTimeSeries
@@ -36,53 +40,47 @@ from akkudoktoreos.utils.datetimeutil import DateTime, to_datetime
 def _day(overview: dict, day: DateTime, dark: bool) -> FT:
     start = day.int_timestamp * 1000
     end = day.add(days=1).int_timestamp * 1000
+    zone = overview["timezone"]
     window = Range1d(start=start, end=end)
     ink = "white" if dark else "black"
     marker = Span(dimension="height", line_color=ink, line_width=2)
-    clock = Label(
-        x=0,
-        y=0,
-        y_units="screen",
-        text_color=ink,
-        text_font_size="10pt",
-        background_fill_color="#1e1e1e" if dark else "white",
-    )
-    select = CustomJS(
-        args=dict(marker=marker, clock=clock, zone=overview["timezone"], windowRange=window),
-        code="""
-        if (cb_obj.x < windowRange.start || cb_obj.x >= windowRange.end) return;
-        marker.location = clock.x = Math.round(cb_obj.x / 1000) * 1000;
-        clock.text_align = cb_obj.x > (windowRange.start + windowRange.end)/2 ? "right" : "left";
-        clock.text = new Intl.DateTimeFormat("en-GB", {
-            timeZone: zone, hour: "2-digit", minute: "2-digit", timeZoneName: "shortOffset"
-        }).format(clock.x);
-        """,
-    )
     formatter = CustomJSTickFormatter(
-        args=dict(zone=overview["timezone"]),
+        args=dict(zone=zone),
         code="""
         return new Intl.DateTimeFormat("en-GB", {
             timeZone: zone, hour: "2-digit", minute: "2-digit"
         }).format(tick);
-    """,
+        """,
     )
     totals = []
+    headings = []
     plots = []
+    power_max = 1.0
+    boundaries = {start, end}
+    readings = []
     for key, title, color in (
-        ("pv", tr("PV yield"), "#e9ac36" if dark else "#ae6c07"),
+        ("pv", tr("PV power"), "#e9ac36" if dark else "#ae6c07"),
         ("load", tr("Household consumption"), "#62baf0" if dark else "#2576ac"),
         ("price", tr("Grid purchase price"), "#4ac6a3" if dark else "#087960"),
     ):
         series = overview.get(key) or {}
         points = series.get("price" if key == "price" else "forecast", [])
-        # Raw samples mark interval starts. Never extend a bar across missing intervals.
-        samples = [(t, v) for t, v in points if start <= t < end]
-        times = [t for t, _ in samples]
+        samples = {t: v for t, v in points if start <= t < end}
+        times = list(samples)
+        values = list(samples.values())
+        # The overview omits missing samples. A gap must not extend the preceding price.
         step = min([3_600_000, *(b - a for a, b in pairwise(times))])
-        complete = len(times) * step == end - start and all(
-            t == start + i * step for i, t in enumerate(times)
-        )
+        stops = [min(t + step, end) for t in times]
+        boundaries.update(times)
+        boundaries.update(stops)
+        gaps = [(a, b) for a, b in zip([start, *stops], [*times, end]) if a < b]
+        unit = series.get("unit", "ct/kWh") if key == "price" else "W"
+        pattern = "#,##0.00" if key == "price" else "#,##0.#"
+        labels = [format_decimal(v, pattern, locale=LANGUAGE.get()) + " " + unit for v in values]
+        readings.append((title, times, stops, labels))
+        complete = not gaps
         if key != "price":
+            power_max = max(power_max, max(values, default=0))
             daily = next((row for row in series.get("daily", []) if row["day"] == start), None)
             complete = complete and bool(daily and daily["complete"])
             total = "—"
@@ -93,18 +91,31 @@ def _day(overview: dict, day: DateTime, dark: bool) -> FT:
                 )
                 if not complete:
                     total += " (" + tr("partial") + ")"
-            totals.append(Div(P(title, cls="text-sm"), Strong(total, cls="text-lg tabular-nums")))
-        unit = series.get("unit", "ct/kWh") if key == "price" else "W"
-        heading = f"{title} [{unit}]"
-        if not complete:
-            heading += " · " + (tr("Incomplete") if times else tr("No data"))
-        chart_title = Title(text=heading)
-        chart_title.update(offset=-48)
+            totals.append(
+                Div(
+                    P(tr("PV yield") if key == "pv" else title, cls="text-sm"),
+                    Strong(total, cls="text-lg tabular-nums"),
+                )
+            )
+        status = ""
+        if not times:
+            status = tr("No data")
+        elif not complete:
+            status = tr("Incomplete")
+            if gaps:
+                status += f" ({len(times)}/{(end - start) // step})"
+        headings.append(
+            Div(
+                Strong(f"{title} [{unit}]"),
+                TextSpan(status),
+                cls="flex flex-wrap justify-between gap-x-2 text-sm",
+            )
+        )
         plot = create_figure(
-            title=chart_title,
+            title="",
             x_range=window,
             sizing_mode="stretch_width",
-            height=164,
+            height=124,
             tools="",
             toolbar_location=None,
             min_border_left=54,
@@ -114,23 +125,137 @@ def _day(overview: dict, day: DateTime, dark: bool) -> FT:
         plot.yaxis.minor_tick_line_color = None
         plot.yaxis.ticker = BasicTicker(desired_num_ticks=4)
         if not times:
-            plot.y_range = Range1d(start=0, end=1)
+            if key == "price":
+                plot.y_range = Range1d(start=0, end=1)
             plot.yaxis.visible = False
             plot.ygrid.visible = False
         plot.xaxis.formatter = formatter
         plot.vbar(
-            x=[t + step / 2 for t in times],
-            top=[v for _, v in samples],
+            x=[(a + b) / 2 for a, b in zip(times, stops)],
+            top=values,
             width=step * 0.94,
             color=color,
         )
+        for left, right in gaps:
+            plot.add_layout(
+                BoxAnnotation(
+                    left=left,
+                    right=right,
+                    line_color=None,
+                    fill_alpha=0,
+                    hatch_pattern="/",
+                    hatch_color=ink,
+                    hatch_alpha=0.22,
+                    hatch_scale=8,
+                )
+            )
         plot.add_layout(marker)
-        plot.add_layout(clock)
-        plot.js_on_event("tap", select)
         bokey_apply_theme_to_plot(plot, dark)
         plots.append(plot)
-    script, div = components(column(*plots, sizing_mode="stretch_width"))
-    return Div(Div(*totals, cls="flex flex-wrap gap-x-8 gap-y-1 mb-2"), NotStr(div), NotStr(script))
+    plots[0].y_range = plots[1].y_range = Range1d(start=0, end=power_max * 1.05)
+
+    controls = _interval_controls(overview, sorted(boundaries), readings, marker, plots)
+    script, divs = components(tuple(plots))
+    return Div(
+        Div(*totals, cls="flex flex-wrap gap-x-8 gap-y-1 mb-2"),
+        controls,
+        *(Div(heading, NotStr(div), cls="mb-2") for heading, div in zip(headings, divs)),
+        NotStr(script),
+    )
+
+
+def _interval_controls(
+    overview: dict,
+    edges: list[int],
+    readings: list[tuple[str, list[int], list[int], list[str]]],
+    marker: Span,
+    plots: list[figure],
+) -> FT:
+    # Combine interval edges so a single selection also works for mixed resolutions.
+    if len(edges) == 2:
+        return P(tr("No prediction data available."), cls="mb-3")
+    start, end = edges[0], edges[-1]
+    zone = overview["timezone"]
+    now = to_datetime(overview["generated_at"] / 1000, in_timezone=zone)
+    if start != overview["today"]:
+        now = now.add(days=1)
+    selected = max(0, min(len(edges) - 2, bisect_right(edges, now.int_timestamp * 1000) - 1))
+    # Include both offsets across the clock change, including the repeated hour.
+    pattern = "HH:mm Z" if end - start != 86_400_000 else "HH:mm"
+    clocks = [to_datetime(t / 1000, in_timezone=zone, as_string=pattern) for t in edges]
+    intervals = []
+    for left, right in pairwise(clocks):
+        first, _, offset = left.partition(" ")
+        last, _, next_offset = right.partition(" ")
+        if offset and offset == next_offset:
+            intervals.append(f"{first}–{last} (UTC{offset})")
+        else:
+            intervals.append(f"{left} – {right}")
+    columns = [intervals]
+    for _, times, stops, labels in readings:
+        column = []
+        for t in edges[:-1]:
+            i = bisect_right(times, t) - 1
+            column.append(labels[i] if i >= 0 and t < stops[i] else tr("No data"))
+        columns.append(column)
+    marker.location = (edges[selected] + edges[selected + 1]) / 2
+    slider_id = f"prediction-time-{start}"
+    bind_slider = CustomJS(
+        args=dict(marker=marker, edges=edges, columns=columns, sliderId=slider_id),
+        code="""
+        const slider = document.getElementById(sliderId);
+        const outputs = slider.parentElement.querySelectorAll("[data-reading]");
+        slider.oninput = () => {
+            const i = slider.valueAsNumber;
+            marker.location = (edges[i] + edges[i+1]) / 2;
+            slider.setAttribute("aria-valuetext", columns[0][i]);
+            outputs.forEach((el, j) => el.textContent = columns[j][i]);
+        };
+        """,
+    )
+    select = CustomJS(
+        args=dict(edges=edges, sliderId=slider_id),
+        code="""
+        const x = Math.round(cb_obj.x);
+        if (x < edges[0] || x >= edges.at(-1)) return;
+        const slider = document.getElementById(sliderId);
+        slider.value = edges.findIndex(t => t > x) - 1;
+        slider.dispatchEvent(new Event("input"));
+        """,
+    )
+    document = Document()
+    document.js_on_event("document_ready", bind_slider)
+    for plot in plots:
+        plot.js_on_event("tap", select)
+        document.add_root(plot)
+    return Div(
+        Div(
+            *(
+                Div(
+                    P(title, cls="text-xs"),
+                    Strong(values[selected], data_reading="value", cls="text-sm tabular-nums"),
+                )
+                for title, values in zip(
+                    [tr("Time interval"), *(row[0] for row in readings)], columns
+                )
+            ),
+            aria_live="polite",
+            aria_atomic="true",
+            cls="grid grid-cols-2 sm:grid-cols-4 gap-2",
+        ),
+        Input(
+            type="range",
+            id=slider_id,
+            min=0,
+            max=len(intervals) - 1,
+            value=selected,
+            aria_label=tr("Time interval"),
+            aria_valuetext=intervals[selected],
+            cls="w-full h-9 cursor-pointer accent-green-700 dark:accent-green-400",
+        ),
+        P(tr("Select a time on the slider or in a chart."), cls="text-xs"),
+        cls="border-y py-2 mb-3",
+    )
 
 
 def WeatherTempAirHumidityForecast(
@@ -298,10 +423,11 @@ def Prediction(eos_host: str, eos_port: Union[str, int], data: Optional[dict] = 
                     name="prediction-day",
                     value=str(offset),
                     checked=offset == 0,
+                    cls="sr-only",
                     onchange="document.querySelectorAll('[data-forecast-day]').forEach(p => p.hidden = p.dataset.forecastDay !== this.value)",
                 ),
-                f"{title} {date_label}",
-                cls="inline-flex items-center gap-2 cursor-pointer py-2",
+                TextSpan(f"{title} {date_label}", cls="uk-btn uk-btn-default"),
+                cls="cursor-pointer",
             )
         )
         panels.append(
@@ -309,7 +435,12 @@ def Prediction(eos_host: str, eos_port: Union[str, int], data: Optional[dict] = 
         )
     return Div(
         Div(
-            *choices,
+            Style("""
+            .prediction-days input:checked + span {background:#166534;color:white}
+            .prediction-days input:focus-visible + span {outline:2px solid #16a34a;outline-offset:2px}
+            .prediction-days span {padding:0 0.5rem;min-height:44px}
+            """),
+            Div(*choices, cls="prediction-days inline-flex"),
             P(overview["timezone"], cls="text-sm"),
             cls="flex flex-wrap items-center gap-x-4 mb-2",
         ),

@@ -1,1 +1,1 @@
-EOSdash Prediction compares PV yield, household consumption and grid purchase prices for today or tomorrow on a shared local time axis and flags incomplete forecasts.
+EOSdash Prediction compares PV yield, household consumption and grid purchase prices for today or tomorrow. Select a time in any chart or use the keyboard-accessible slider to read all three forecasts together. Shading marks missing intervals.

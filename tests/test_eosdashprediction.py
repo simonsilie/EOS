@@ -3,6 +3,7 @@ from unittest.mock import Mock
 import pandas as pd
 import pytest
 import requests
+from bs4 import BeautifulSoup
 from fasthtml.common import to_xml
 
 from akkudoktoreos.server.dash import prediction
@@ -240,6 +241,7 @@ class TestPrediction:
         overview = {
             "timezone": zone,
             "today": start,
+            "generated_at": start + 4 * 3_600_000 + 60_000,
             "pv": {
                 "forecast": [[start - 900_000, 0], *points],
                 "daily": [
@@ -262,12 +264,50 @@ class TestPrediction:
         page = to_xml(prediction.Prediction("localhost", 8503))
         assert "Today" in page and "Tomorrow" in page and "<details" in page
         assert "23.45 kWh" in page and "0.00 kWh (partial)" in page
-        today, following = [call.args[0].children for call in render.call_args_list]
+        today = render.call_args_list[0].args[0]
         assert today[0].x_range.start == start and today[0].x_range.end == tomorrow
         assert all(plot.x_range is today[0].x_range for plot in today)
         assert len(today[0].renderers[0].data_source.data["top"]) == hours
-        assert today[0].title.text == "PV yield [W]"
-        assert today[1].title.text.endswith("No data")
-        assert today[2].title.text == "Grid purchase price [ct/kWh] · Incomplete"
-        assert following[0].title.text.endswith("Incomplete")
-        assert following[2].title.text.endswith("No data")
+        assert today[0].y_range is today[1].y_range
+        assert today[0].y_range.end >= hours - 1
+        panels = BeautifulSoup(page, "html.parser").select("[data-forecast-day]")
+        assert "PV power [W]" in panels[0].text
+        assert "Grid purchase price [ct/kWh]" in panels[0].text
+        assert f"Incomplete ({hours - 1}/{hours})" in panels[0].text
+        assert "No data" in panels[1].text
+        slider = panels[0].select_one("input[type=range]")
+        assert slider is not None and slider["value"] == "4"
+        assert [item.text for item in panels[0].select("[data-reading]")][1:] == [
+            "4 W",
+            "No data",
+            "No data",
+        ]
+        assert any(
+            gap.left == start + 4 * 3_600_000 and gap.right == start + 5 * 3_600_000
+            for gap in today[2].select(type=prediction.BoxAnnotation)
+        )
+
+    def test_quarter_hour_price_with_hourly_power(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        start = to_datetime("2026-10-25", in_timezone="Europe/Berlin").int_timestamp * 1000
+        quarter = 900_000
+        repeated = start + 12 * quarter
+        overview = {
+            "timezone": "Europe/Berlin",
+            "today": start,
+            "generated_at": repeated + quarter + 1,
+            "pv": {"forecast": [[repeated, 0]]},
+            "load": {"forecast": [[repeated, 800]]},
+            "price": {"price": [[repeated, 5], [repeated + quarter, -1.25]]},
+        }
+
+        def get(url: str, **kwargs: object) -> Mock:
+            return Mock(json=lambda: overview if url.endswith("/overview") else [])
+
+        monkeypatch.setattr(prediction.requests, "get", get)
+        page = BeautifulSoup(to_xml(prediction.Prediction("localhost", 8503)), "html.parser")
+        assert [item.text for item in page.select("[data-reading]")] == [
+            "02:15–02:30 (UTC+01:00)",
+            "0 W",
+            "800 W",
+            "-1.25 ct/kWh",
+        ]
